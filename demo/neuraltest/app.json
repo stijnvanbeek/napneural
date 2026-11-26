@@ -1,0 +1,13 @@
+{
+    "Type": "nap::ProjectInfo",
+    "mID": "ProjectInfo",
+    "Title": "Test",
+    "Version": "1.0.0",
+    "RequiredModules": [
+        "napneural",
+        "napcore"
+    ],
+    "Data": "data/default.json",
+    "ServiceConfig": "",
+    "PathMapping": "cache/path_mapping.json"
+}
