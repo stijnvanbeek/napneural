@@ -1,5 +1,7 @@
 #include "neuron.h"
 
+#include <cmath>
+
 namespace neural
 {
 
@@ -11,16 +13,23 @@ namespace neural
     }
 
 
-    void Neuron::calculateValue()
+    void Neuron::calculateValue(EActivationFunction activation)
     {
         Value rawValue = 0.f;
         for (auto& input : mInputs)
-			rawValue += input->getValue();
-		rawValue += mBias;
-//        mValue = mSigmoid.get(rawValue);
-//		mDerivativeValue = mSigmoid.getDerivative(rawValue);
-        mValue = sigmoid(rawValue);
-        mDerivativeValue = sigmoidDerivative(rawValue);
+            rawValue += input->getValue();
+        rawValue += mBias;
+
+        if (activation == EActivationFunction::Tanh)
+        {
+            mValue = std::tanh(rawValue);
+            mDerivativeValue = 1.f - mValue * mValue;
+        }
+        else
+        {
+            mValue = sigmoid(rawValue);
+            mDerivativeValue = mValue * (1.f - mValue);
+        }
     }
 
 
@@ -39,7 +48,6 @@ namespace neural
 				mInputs[i]->setWeightBackPropagationMemory(d);
 			}
 			result.mBias = -d * mBias;
-//			setBiasBackPropagationMemory(d1 * d2);
 		}
 
 		// this is a hidden layer neuron

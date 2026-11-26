@@ -9,7 +9,7 @@
 namespace neural
 {
 
-    Network::Network() : mSigmoid(-10.f, 10.f, 256)
+    Network::Network() : mSigmoid(-10.f, 10.f, 256), mTanh(-10.f, 10.f, 256)
     {
         mTrainThread = std::thread([&](){
             std::vector<const Result*> shuffledData;
@@ -19,6 +19,14 @@ namespace neural
             bool log = false;
             while (!mStopping)
             {
+                // Sleep until new training data arrives, no busy polling when idle
+                if (shuffledData.empty())
+                {
+                    std::unique_lock<std::mutex> lock(mTrainConditionMutex);
+                    mTrainCondition.wait(lock, [&](){ return mStopping.load() || mAsyncTrainDataReady.load() != nullptr; });
+                    if (mStopping)
+                        break;
+                }
                 if (mAsyncTrainDataReady.load() != nullptr)
                 {
                     shuffledData.clear();
@@ -39,6 +47,7 @@ namespace neural
     Network::~Network()
     {
         mStopping = true;
+        mTrainCondition.notify_all();
         mTrainThread.join();
     }
 
@@ -77,7 +86,109 @@ namespace neural
 				for (auto i = 0; i < neuron->getInputCount(); ++i)
 					neuron->getInput(i).setWeight(neural::random(0.f, 1.f));
 			}
+		mOptimized = false;
 	}
+
+
+    void Network::setActivationFunction(EActivationFunction mode)
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mActivationFunction = mode;
+    }
+
+
+    Value Network::activate(Value value) const
+    {
+        // Single-lane version of the vectorized table lookup below
+        nap::float8 lanes = activateVec(nap::float8(value));
+        return lanes[0];
+    }
+
+
+    nap::float8 Network::activateVec(nap::float8 value) const
+    {
+        // Select the lookup table once, map all 8 lanes into table space using vector
+        // instructions, only the two table reads and the interpolation per lane stay scalar
+        const Value* table = mSigmoid.data();
+        int entryCount = mSigmoid.entryCount();
+        Value tableMin = mSigmoid.getMin();
+        Value inverseRange = mSigmoid.getInverseRange();
+        if (mActivationFunction == EActivationFunction::Tanh)
+        {
+            table = mTanh.data();
+            entryCount = mTanh.entryCount();
+            tableMin = mTanh.getMin();
+            inverseRange = mTanh.getInverseRange();
+        }
+        float maxIndex = float(entryCount - 1);
+
+        // proportion in [0, 1] maps the value into the table's range, scaled to table indices;
+        // values outside the range saturate, both activation functions are flat out there
+        nap::float8 scaled = (value - nap::float8(tableMin)) * nap::float8(inverseRange) * nap::float8(maxIndex);
+
+        nap::float8 result;
+        for (int lane = 0; lane < 8; ++lane)
+        {
+            float index = scaled[lane];
+            if (index < 0.f)
+                index = 0.f;
+            else if (index > maxIndex)
+                index = maxIndex;
+            int left = int(index);
+            float lerp = index - float(left);
+            if (left >= entryCount - 1)
+            {
+                left = entryCount - 2;
+                lerp = 1.f;
+            }
+            result[lane] = table[left] * (1.f - lerp) + lerp * table[left + 1];
+        }
+        return result;
+    }
+
+
+    void Network::optimize()
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+
+        // Flatten the network: contiguous values per layer, per layer a transposed weight matrix
+        // and bias blocks, so every layer processes as a matrix-vector multiply over 8 output neurons at a time
+        size_t layerCount = mLayers.size();
+        mOptimizedValues.assign(layerCount, {});
+        mOptimizedWeights.assign(layerCount, {});
+        mOptimizedBiases.assign(layerCount, {});
+
+        for (size_t layerIndex = 0; layerIndex < layerCount; ++layerIndex)
+        {
+            auto& layer = mLayers[layerIndex];
+            size_t outputCount = layer.size();
+            size_t groupCount = (outputCount + 7) / 8;
+            mOptimizedValues[layerIndex].resize(groupCount * 8, 0.f);
+
+            // The input layer holds values only
+            if (layerIndex == 0)
+                continue;
+
+            size_t inputCount = mLayers[layerIndex - 1].size();
+            auto& weights = mOptimizedWeights[layerIndex];
+            auto& biases = mOptimizedBiases[layerIndex];
+            weights.assign(inputCount * groupCount, nap::float8(0.f));
+            biases.assign(groupCount, nap::float8(0.f));
+
+            // Transposed layout: block [inputIndex][group] holds the weights of the 8 output
+            // neurons in group for one input, lane = output neuron within the group
+            for (size_t outputIndex = 0; outputIndex < outputCount; ++outputIndex)
+            {
+                auto& neuron = layer[outputIndex];
+                size_t group = outputIndex / 8;
+                size_t lane = outputIndex % 8;
+                biases[group][lane] = neuron->getBias();
+                for (size_t inputIndex = 0; inputIndex < inputCount; ++inputIndex)
+                    weights[inputIndex * groupCount + group][lane] = neuron->getInput(inputIndex).getWeight();
+            }
+        }
+        mOptimized = true;
+    }
 
 
     void Network::trainEpoch(std::vector<const Result*>& shuffledData, int miniBatchSize, Value learningRate, bool log, int epochNr)
@@ -150,6 +261,7 @@ namespace neural
         mAsyncLearningRate = learningRate;
         mAsyncLog = log;
         mAsyncTrainDataReady.store(&mAsyncTrainData);
+        mTrainCondition.notify_one();
     }
 
 
@@ -173,7 +285,8 @@ namespace neural
 		// Perform back propagation for all data pairs
 		for (auto& result : data)
 		{
-			processInputValues(result->mInputs);
+			// Back propagation reads the neuron values, always use the scalar forward pass here
+			processInputValues(result->mInputs, false);
 
 			// Loop backwards through all layers, include the output layer, exclude the input layer
 			for (auto layerIndex = mLayers.size() - 1; layerIndex > 0; --layerIndex)
@@ -216,20 +329,47 @@ namespace neural
 				neuron->setBias(mBiasDeltas[layerIndex][neuronIndex]);
 			}
 		}
+		mOptimized = false;
 	}
 
 
     std::vector<Value> Network::process(const std::vector<Value>& inputValues)
     {
-        std::lock_guard<std::mutex> lock(mMutex);
-
-        processInputValues(inputValues);
-        std::vector<Value> result = getOutputValues();
-        return result;
+    	if (mOptimized)
+    	{
+    		// We are working with optimized copies, no lock needed
+    		processInputValues(inputValues, true);
+    		std::vector<Value> result = getOutputValues();
+    		return result;
+    	}
+    	else
+    	{
+    		std::lock_guard<std::mutex> lock(mMutex);
+    		processInputValues(inputValues, false);
+    		std::vector<Value> result = getOutputValues();
+    		return result;
+    	}
     }
 
 
-    std::vector<Value> Network::getErrorMargins(const std::vector<Result>& data)
+	void Network::process(const std::vector<Value> &inputValues, std::vector<Value> &outputValues)
+	{
+    	if (mOptimized)
+    	{
+    		// We are working with optimized copies, no lock needed
+    		processInputValues(inputValues, true);
+    		getOutputValues(outputValues);
+    	}
+    	else
+    	{
+    		std::lock_guard<std::mutex> lock(mMutex);
+    		processInputValues(inputValues, false);
+    		getOutputValues(outputValues);
+    	}
+    }
+
+
+	std::vector<Value> Network::getErrorMargins(const std::vector<Result>& data)
     {
         std::lock_guard<std::mutex> lock(mMutex);
 
@@ -237,7 +377,7 @@ namespace neural
 
         for (auto i = 0; i < data.size(); ++i)
         {
-            processInputValues(data[i].mInputs);
+            processInputValues(data[i].mInputs, mOptimized);
             auto outputValues = getOutputValues();
             for (auto outputIndex = 0; outputIndex < result.size(); ++outputIndex)
                 result[outputIndex] += fabs(data[i].mOutputs[outputIndex] - outputValues[outputIndex]);
@@ -250,10 +390,46 @@ namespace neural
     }
 
 
-    void Network::processInputValues(const std::vector<Value>& inputValues)
+    void Network::processInputValues(const std::vector<Value>& inputValues, bool optimized)
     {
         assert(mLayers.size() > 1);
         assert(inputValues.size() == mLayers.begin()->size());
+
+        if (optimized)
+        {
+            // Copy the input values and run every layer as a transposed matrix-vector multiply
+            auto& inputBuffer = mOptimizedValues[0];
+            for (size_t i = 0; i < inputValues.size(); ++i)
+                inputBuffer[i] = inputValues[i];
+
+            for (size_t layerIndex = 1; layerIndex < mLayers.size(); ++layerIndex)
+            {
+                const auto& layerInputValues = mOptimizedValues[layerIndex - 1];
+                auto& layerOutputValues = mOptimizedValues[layerIndex];
+                const auto& weights = mOptimizedWeights[layerIndex];
+                const auto& biases = mOptimizedBiases[layerIndex];
+                size_t inputCount = mLayers[layerIndex - 1].size();
+                size_t outputCount = mLayers[layerIndex].size();
+                size_t groupCount = (outputCount + 7) / 8;
+
+                // Every float8 accumulator holds the running sums of 8 output neurons,
+                // each input broadcasts its value across the lanes of one weight block
+                for (size_t group = 0; group < groupCount; ++group)
+                {
+                    nap::float8 accumulator = biases[group];
+                    for (size_t inputIndex = 0; inputIndex < inputCount; ++inputIndex)
+                        accumulator = accumulator + weights[inputIndex * groupCount + group] * nap::float8(layerInputValues[inputIndex]);
+                    nap::float8 activated = activateVec(accumulator);
+                    for (size_t lane = 0; lane < 8; ++lane)
+                    {
+                        size_t outputIndex = group * 8 + lane;
+                        if (outputIndex < outputCount)
+                            layerOutputValues[outputIndex] = activated[lane];
+                    }
+                }
+            }
+            return;
+        }
 
         auto& inputLayer = *mLayers.begin();
         for (auto i = 0; i < inputValues.size(); ++i)
@@ -261,7 +437,7 @@ namespace neural
 
         for (auto layerIndex = 1; layerIndex < mLayers.size(); ++layerIndex) {
             for (auto &neuron : mLayers[layerIndex])
-                neuron->calculateValue();
+                neuron->calculateValue(mActivationFunction);
         }
     }
 
@@ -269,11 +445,25 @@ namespace neural
     std::vector<Value> Network::getOutputValues() const
     {
         std::vector<Value> outputValues;
-        auto& outputLayer = mLayers.back();
-        outputValues.resize(outputLayer.size());
-        for (auto i = 0; i < outputLayer.size(); ++i)
-            outputValues[i] = outputLayer[i]->getValue();
-        return outputValues;
+    	getOutputValues(outputValues);
+        return std::move(outputValues);
     }
+
+
+	void Network::getOutputValues(std::vector<Value> &outputValues) const
+	{
+    	auto& outputLayer = mLayers.back();
+    	outputValues.resize(outputLayer.size());
+    	if (mOptimized)
+    	{
+    		// Read the values from the optimized buffer
+    		const auto& buffer = mOptimizedValues.back();
+    		for (auto i = 0; i < outputLayer.size(); ++i)
+    			outputValues[i] = buffer[i];
+    		return;
+    	}
+    	for (auto i = 0; i < outputLayer.size(); ++i)
+    		outputValues[i] = outputLayer[i]->getValue();
+	}
 
 }

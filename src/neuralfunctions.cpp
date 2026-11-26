@@ -42,12 +42,16 @@ namespace neural
 
     Value Sigmoid::get(Value x)
     {
-        assert(x >= mMin && x <= mMax);
         float proportion = (x - mMin) * mInverseRange;
         float index = proportion * (mValues.size() - 1);
         int left = int(index);
         int right = left + 1;
         float lerpValue = index - left;
+        if (left >= int(mValues.size()) - 1)
+        {
+            left = int(mValues.size()) - 2;
+            lerpValue = 1.f;
+        }
         return mValues[left] * (1.f - lerpValue) + lerpValue * mValues[right];
     }
 
@@ -55,6 +59,35 @@ namespace neural
     Value Sigmoid::getDerivative(Value x)
     {
         return get(x) * (1 - get(x));
+    }
+
+
+    Tanh::Tanh(Value min, Value max, int n) : mMin(min), mMax(max)
+    {
+        Value inc = (max - min) / Value(n);
+        Value x = min;
+        for (auto i = 0; i < n; ++i)
+        {
+            mValues.emplace_back(std::tanh(x));
+            x += inc;
+        }
+        mInverseRange = 1.f / (mMax - mMin);
+    }
+
+
+    Value Tanh::get(Value x)
+    {
+        float proportion = (x - mMin) * mInverseRange;
+        float index = proportion * (mValues.size() - 1);
+        int left = int(index);
+        int right = left + 1;
+        float lerpValue = index - left;
+        if (left >= int(mValues.size()) - 1)
+        {
+            left = int(mValues.size()) - 2;
+            lerpValue = 1.f;
+        }
+        return mValues[left] * (1.f - lerpValue) + lerpValue * mValues[right];
     }
 
 

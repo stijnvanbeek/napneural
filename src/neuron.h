@@ -32,7 +32,7 @@ namespace neural
 		void setBiasBackPropagationMemory(Value value) { mBiasBackPropagationMemory = value; }
 		Value getBiasBackPropagationMemory() const { return mBiasBackPropagationMemory; }
 
-		void calculateValue();
+		void calculateValue(EActivationFunction activation);
 		Delta getBackPropagationDeltas(const std::vector<Value>& targetOutputValues);
 
 		size_t getInputCount() const { return mInputs.size(); }
