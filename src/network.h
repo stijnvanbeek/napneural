@@ -11,13 +11,24 @@
 
 namespace neural
 {
-
-    class NAPAPI Network
+	/**
+	 * Multi layer perceptron neural network that supports:
+	 * - simple inference
+	 * - training through back propagation
+	 * - async training and inference thread safe
+	 * - optimized inference with platform specific vector instructions
+	 */
+	class NAPAPI Network
     {
     public:
+		// Single layer of neurons in the network
         using Layer = std::vector<std::unique_ptr<Neuron>>;
 
-        struct Result
+		/**
+		 * Inputs and outputs pair used to train the network:
+		 * with a given <mInputs> it should output <mOutputs>
+		 */
+		struct Result
         {
 			Result(const std::vector<Value>& inputs, const std::vector<Value>& outputs) : mInputs(inputs), mOutputs(outputs) { }
             std::vector<Value> mInputs;
@@ -28,11 +39,31 @@ namespace neural
         Network();
         virtual ~Network();
 
-        void addLayer(std::size_t size);
+		/**
+		 * Adds a layer to the perceptron network
+		 * @param size Number of neurons in the layer
+		 */
+		void addLayer(std::size_t size);
+
+		/**
+		 * Randomize all weights in the network
+		 */
 		void randomize();
+
+		/**
+		 * Copy weights and biases to optimized memory pool for fast inference.
+		 */
 		void optimize();
 
+		/**
+		 * Selects type of activation function to use
+		 * @param mode sigmoid or tanh
+		 */
 		void setActivationFunction(EActivationFunction mode);
+
+		/**
+		 * @return Currently used activation function
+		 */
 		EActivationFunction getActivationFunction() const { return mActivationFunction; }
 
         void train(const std::vector<Result>& data, int epochs, int miniBatchSize, Value learningRate, bool log = false);

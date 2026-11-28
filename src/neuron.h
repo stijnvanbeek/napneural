@@ -7,17 +7,20 @@
 
 namespace neural
 {
-
-    class Neuron
+	/**
+	 * Single neuron in a multi layer perception network
+	 */
+	class Neuron
     {
     public:
+		//
         struct Delta {
             std::vector<Value> mWeights;
             Value mBias;
         };
 
     public:
-        Neuron(size_t neuronId, Sigmoid& sigmoid) : mId(neuronId), mSigmoid(sigmoid) { }
+        Neuron(size_t neuronId, Sigmoid& sigmoid) : mId(neuronId) { }
         virtual ~Neuron() = default;
 
         void addOutput(Neuron& output);
@@ -46,7 +49,6 @@ namespace neural
         Value mValue = 0.f;
 		Value mDerivativeValue = 0.f;
 		size_t mId = 0;
-		Sigmoid& mSigmoid;
     };
 
 }
